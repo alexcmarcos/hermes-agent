@@ -10946,6 +10946,21 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 _display = _parts[2] if len(_parts) >= 3 else _basename
                 _display = re.sub(r'[^\w.\- ]', '_', _display)
                 _agent_path = _to_agent_path(_vpath)
+                _vid_mode = self._decide_image_input_mode()
+                if _vid_mode == "text":
+                    try:
+                        from tools.vision_tools import video_analyze_tool
+                        _vres = await video_analyze_tool(_agent_path, _display)
+                        _vanalysis = (_vres or {}).get("analysis") or ""
+                    except Exception as _ve:
+                        logger.warning("Video auto-analyze failed: %s", _ve)
+                        _vanalysis = ""
+                    if _vanalysis:
+                        message_text = (
+                            f"[Video '{_display}' analyzed: {_vanalysis}]\n\n"
+                            f"{message_text}"
+                        )
+                        continue
                 _note = (
                     f"[The user sent a video attachment: '{_display}'. "
                     f"It is saved at: {_agent_path}. "
