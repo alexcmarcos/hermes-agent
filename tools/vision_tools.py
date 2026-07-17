@@ -580,6 +580,53 @@ def _is_image_size_error(error: Exception) -> bool:
     ))
 
 
+def _is_retryable_vision_error(error: Exception) -> bool:
+    """True if a vision call failed in a way a *different* model might fix."""
+    err_str = str(error).lower()
+    if any(hint in err_str for hint in (
+        "429", "rate limit", "rate-limit", "too many requests",
+        "500", "502", "503", "504", "bad gateway", "service",
+        "gateway", "upstream", "timeout", "timed out", "deadline",
+        "provider returned error", "temporarily rate-limited",
+        "unavailable for free", "no endpoints found", "model not found",
+    )):
+        return True
+    for attr in ("status_code", "code"):
+        val = getattr(error, attr, None)
+        if val in (429, 500, 502, 503, 504) or str(val) == "429":
+            return True
+    return False
+
+
+def _resolve_vision_model_candidates(model):
+    """Ordered vision models to try: explicit arg -> auxiliary.vision.model ->
+    auxiliary.vision.fallback_models -> built-in default. Deduplicated."""
+    candidates = []
+    try:
+        from hermes_cli.config import cfg_get, load_config
+        _cfg = load_config()
+        _vision_cfg = cfg_get(_cfg, "auxiliary", "vision", default={}) or {}
+        _primary = _vision_cfg.get("model") or ""
+        _fallbacks = _vision_cfg.get("fallback_models") or []
+        if isinstance(_fallbacks, str):
+            _fallbacks = [f.strip() for f in _fallbacks.split(",") if f.strip()]
+        if model:
+            candidates.append(model)
+        if _primary:
+            candidates.append(_primary)
+        candidates.extend([str(f) for f in _fallbacks if f])
+    except Exception:
+        if model:
+            candidates.append(model)
+    if not candidates:
+        candidates.append("google/gemma-4-31b-it:free")
+    seen = set(); out = []
+    for c in candidates:
+        if c and c not in seen:
+            seen.add(c); out.append(c)
+    return out
+
+
 def _image_exceeds_dimension(image_path: Path, max_dimension: int) -> bool:
     """True if the image's longest side exceeds ``max_dimension`` px.
 
@@ -1248,34 +1295,67 @@ async def vision_analyze_tool(
         }
         if model:
             call_kwargs["model"] = model
-        # Try full-size image first; on size-related rejection, downscale and retry.
-        try:
-            response = await async_call_llm(**call_kwargs)
-        except Exception as _api_err:
-            if (_is_image_size_error(_api_err)
-                    and len(image_data_url) > _RESIZE_TARGET_BYTES):
-                logger.info(
-                    "API rejected image (%.1f MB, likely too large); "
-                    "auto-resizing to ~%.0f MB and retrying...",
-                    len(image_data_url) / (1024 * 1024),
-                    _RESIZE_TARGET_BYTES / (1024 * 1024),
+        # Build the ordered model list (primary + fallback_models from config).
+        _model_candidates = _resolve_vision_model_candidates(model)
+        response = None
+        analysis = ""
+        _last_err = None
+        for _cand_idx, _cand_model in enumerate(_model_candidates):
+            try:
+                call_kwargs["model"] = _cand_model
+                try:
+                    response = await async_call_llm(**call_kwargs)
+                except Exception as _api_err:
+                    if (_is_image_size_error(_api_err)
+                            and len(image_data_url) > _RESIZE_TARGET_BYTES):
+                        logger.info(
+                            "API rejected image (%.1f MB, likely too large); "
+                            "auto-resizing to ~%.0f MB and retrying...",
+                            len(image_data_url) / (1024 * 1024),
+                            _RESIZE_TARGET_BYTES / (1024 * 1024),
+                        )
+                        image_data_url = await _run_encode_on_cpu_executor(
+                            _resize_image_for_vision,
+                            temp_image_path, mime_type=detected_mime_type)
+                        messages[0]["content"][1]["image_url"]["url"] = image_data_url
+                        response = await async_call_llm(**call_kwargs)
+                    else:
+                        raise
+                analysis = extract_content_or_reasoning(response)
+                if not analysis:
+                    logger.warning(
+                        "Vision LLM (%s) returned empty content, retrying once",
+                        _cand_model,
+                    )
+                    response = await async_call_llm(**call_kwargs)
+                    analysis = extract_content_or_reasoning(response)
+                if analysis:
+                    if _cand_idx > 0:
+                        logger.info(
+                            "Vision fallback succeeded on model %s (primary unavailable)",
+                            _cand_model,
+                        )
+                    break
+                _last_err = RuntimeError(
+                    f"Vision model {_cand_model} returned empty analysis")
+                logger.warning(
+                    "Vision model %s returned empty analysis; trying next fallback",
+                    _cand_model,
                 )
-                image_data_url = await _run_encode_on_cpu_executor(
-                    _resize_image_for_vision,
-                    temp_image_path, mime_type=detected_mime_type)
-                messages[0]["content"][1]["image_url"]["url"] = image_data_url
-                response = await async_call_llm(**call_kwargs)
-            else:
+            except Exception as _e:
+                _last_err = _e
+                if _is_retryable_vision_error(_e):
+                    logger.warning(
+                        "Vision model %s failed retryably (%s); trying next fallback",
+                        _cand_model, _e,
+                    )
+                    continue
+                logger.error("Vision model %s failed non-retryably: %s", _cand_model, _e)
                 raise
-        
-        # Extract the analysis — fall back to reasoning if content is empty
-        analysis = extract_content_or_reasoning(response)
-
-        # Retry once on empty content (reasoning-only response)
-        if not analysis:
-            logger.warning("Vision LLM returned empty content, retrying once")
-            response = await async_call_llm(**call_kwargs)
-            analysis = extract_content_or_reasoning(response)
+        else:
+            raise RuntimeError(
+                f"All vision models failed: {_model_candidates}. Last error: {_last_err}"
+            )
 
         analysis_length = len(analysis)
         
